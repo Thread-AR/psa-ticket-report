@@ -1,54 +1,53 @@
 #!/usr/bin/env python3
 """
 Thread Ticket Volume Report — HaloPSA connector
-------------------------------------------------------------
-Runs entirely on your machine. Uses a read-only HaloPSA API
-application (Client ID + Client Secret) that YOU generate and
-control. Nothing is sent to Thread — this script only talks to
-your own HaloPSA instance and writes a local report to disk.
-
-Usage:
-    python halo_ticket_report.py --days 90
 """
+
+from __future__ import annotations
 
 import argparse
 import getpass
 import os
+import re
 import sys
-from datetime import datetime, timedelta, timezone
 
-import requests
-
-# Allow running this script directly from the halo/ folder while
-# still reaching shared/report_utils.py one level up.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from shared.allowed_urls import halo_canonical_base_url, halo_base_url_problem
+from shared.board_filters import board_api_filter
+from shared.cli_common import add_common_report_args
+from shared.http_client import psa_request
+from shared.monthly_sizing import create_monthly_window, ticket_created_at
 from shared.report_utils import (
     aggregate_by_customer,
     anonymize,
-    write_report,
-    write_local_mapping,
-    parse_board_exclusions,
     is_board_excluded,
+    parse_board_exclusions,
+    parse_source_exclusions,
+    write_local_mapping,
+    write_report,
 )
 
+MAX_PAGES = 3000
+PAGE_SIZE = 100
 
-# ---------------------------------------------------------------------------
-# Config / credential handling
-# ---------------------------------------------------------------------------
 
 def load_credentials():
-    base_url = os.environ.get("HALO_BASE_URL") or input(
-        "HaloPSA site base URL (e.g. https://yourinstance.halopsa.com): "
-    ).strip().rstrip("/")
+    raw_base = os.environ.get("HALO_BASE_URL")
+    if not raw_base:
+        raw_base = input(
+            "HaloPSA site base URL (e.g. https://yourinstance.halopsa.com): "
+        ).strip()
+    problem = halo_base_url_problem(raw_base)
+    if problem:
+        raise SystemExit(problem)
+    base_url = halo_canonical_base_url(raw_base)
     client_id = os.environ.get("HALO_CLIENT_ID") or input("HaloPSA API Client ID: ").strip()
     client_secret = os.environ.get("HALO_CLIENT_SECRET") or getpass.getpass(
         "HaloPSA API Client Secret: "
     ).strip()
-    # Only needed on some hosted multi-tenant setups where the auth server
-    # is shared across instances. Leave HALO_TENANT unset if unsure.
     tenant = os.environ.get("HALO_TENANT", "").strip()
     scope = os.environ.get("HALO_SCOPE", "all").strip()
-
     return {
         "base_url": base_url,
         "client_id": client_id,
@@ -58,15 +57,11 @@ def load_credentials():
     }
 
 
-# ---------------------------------------------------------------------------
-# API calls
-# ---------------------------------------------------------------------------
+def secret_values(creds):
+    return [creds["client_secret"], creds["client_id"]]
+
 
 def get_access_token(creds):
-    """
-    HaloPSA uses OAuth2 client-credentials: exchange Client ID + Client
-    Secret at the tenant's /auth/token endpoint for a bearer access token.
-    """
     token_url = f"{creds['base_url']}/auth/token"
     payload = {
         "grant_type": "client_credentials",
@@ -76,157 +71,205 @@ def get_access_token(creds):
     }
     if creds["tenant"]:
         payload["tenant"] = creds["tenant"]
-
-    resp = requests.post(token_url, data=payload, timeout=30)
-    if resp.status_code == 401:
-        raise SystemExit(
-            "Authentication failed (401). Double-check your Client ID and Client Secret."
-        )
-    resp.raise_for_status()
-
+    resp = psa_request(
+        "POST",
+        token_url,
+        psa="halo",
+        data=payload,
+        headers={"Content-Type": "application/x-www-form-urlencoded"},
+        secrets=secret_values(creds),
+    )
     token = resp.json().get("access_token")
     if not token:
-        raise SystemExit(f"No access_token in response from {token_url}: {resp.text}")
+        raise SystemExit("HaloPSA did not return an access token.")
     return token
 
 
+def auth_headers(token):
+    return {"Authorization": f"Bearer {token}", "Accept": "application/json"}
+
+
 def fetch_teams(creds, token):
-    """
-    Returns every Team as [{"id": ..., "name": ...}, ...]. Used by
-    --list-boards to help a prospect find the team to exclude (e.g. an
-    automated-alerts team that shouldn't count as a real ticket).
-    """
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json",
-    }
-    resp = requests.get(f"{creds['base_url']}/api/Team", headers=headers, timeout=30)
-    resp.raise_for_status()
+    resp = psa_request(
+        "GET",
+        f"{creds['base_url']}/api/Team",
+        psa="halo",
+        headers=auth_headers(token),
+        secrets=secret_values(creds),
+    )
     body = resp.json()
     teams = body.get("teams") if isinstance(body, dict) else body
     return [{"id": t.get("id"), "name": t.get("name")} for t in (teams or [])]
 
 
-def fetch_tickets(creds, token, start_date, excluded_boards=None, page_size=100):
-    """
-    Pulls tickets opened on/after start_date, paginating through results,
-    and normalizes each into {"customer_id": ..., "customer_name": ...}
-    for the shared aggregation logic. Tickets whose team matches
-    excluded_boards (by ID or name) are dropped before normalization.
+def fetch_sources(creds, token):
+    auth = auth_headers(token)
+    base = creds["base_url"]
+    types_res = psa_request("GET", f"{base}/api/Lookup", psa="halo", headers=auth, secrets=secret_values(creds))
+    types = types_res.json()
+    lst = types if isinstance(types, list) else types.get("lookups", [])
+    match = None
+    for entry in lst:
+        name = (entry.get("name") or "").strip()
+        if re.match(r"^ticket\s*sources?$", name, re.I):
+            match = entry
+            break
+        if re.match(r"^sources?$", name, re.I):
+            match = entry
+    if not match or match.get("id") is None:
+        return []
+    lid = match["id"]
+    res = psa_request(
+        "GET",
+        f"{base}/api/Lookup?lookupid={lid}",
+        psa="halo",
+        headers=auth,
+        secrets=secret_values(creds),
+    )
+    raw = res.json()
+    values = raw if isinstance(raw, list) else []
+    return [
+        {"id": str(v["id"]), "name": v.get("name")}
+        for v in values
+        if v.get("id") is not None and v.get("name")
+    ]
 
-    Returns (normalized_tickets, excluded_count).
-    """
-    headers = {
-        "Authorization": f"Bearer {token}",
-        "Accept": "application/json",
-    }
+
+def fetch_tickets(
+    creds,
+    token,
+    window,
+    excluded_names,
+    skip_source_ids,
+    exclude_children,
+):
+    headers = auth_headers(token)
     tickets_url = f"{creds['base_url']}/api/Tickets"
-
     normalized = []
     excluded_count = 0
-    page = 1
+    page = 0
 
     while True:
+        page += 1
+        if page > MAX_PAGES:
+            raise SystemExit(
+                f"Stopped after {MAX_PAGES:,} pages so the report does not run forever. "
+                "Try fewer days or more team exclusions."
+            )
         params = {
             "pageinate": "true",
-            "page_size": page_size,
-            "page_no": page,
+            "page_size": str(PAGE_SIZE),
+            "page_no": str(page),
             "datesearch": "dateoccured",
-            "startdate": start_date.strftime("%Y-%m-%d"),
-            "enddate": datetime.now(timezone.utc).strftime("%Y-%m-%d"),
+            "startdate": window["start"],
+            "enddate": window["end"],
         }
-        resp = requests.get(tickets_url, headers=headers, params=params, timeout=30)
-
-        if resp.status_code == 401:
-            raise SystemExit(
-                "Authentication failed (401) fetching tickets. Your token may have "
-                "expired mid-run, or the API application lacks Ticket read access."
-            )
-        if resp.status_code == 403:
-            raise SystemExit(
-                "Access forbidden (403). The Agent tied to this API application "
-                "likely needs read access to Tickets and Clients."
-            )
-        resp.raise_for_status()
-
+        resp = psa_request(
+            "GET",
+            tickets_url,
+            psa="halo",
+            headers=headers,
+            params=params,
+            secrets=secret_values(creds),
+        )
         body = resp.json()
         batch = body.get("tickets") if isinstance(body, dict) else body
         if not batch:
             break
 
         for t in batch:
-            if is_board_excluded(t.get("team_id"), t.get("team"), excluded_boards):
+            if excluded_names and is_board_excluded(
+                t.get("team_id"), t.get("team"), excluded_names
+            ):
                 excluded_count += 1
                 continue
-
+            parent = t.get("parent_id")
+            if exclude_children and parent and parent > 0:
+                continue
+            sid = str(t.get("source")) if t.get("source") is not None else None
+            if sid and sid in skip_source_ids:
+                continue
             cid = t.get("client_id")
             if cid is None:
                 continue
-            normalized.append({
-                "customer_id": cid,
-                "customer_name": t.get("client_name"),
-            })
+            normalized.append(
+                {
+                    "customer_id": cid,
+                    "customer_name": t.get("client_name"),
+                    "created_at": ticket_created_at(t.get("dateoccured")),
+                }
+            )
 
-        print(f"  fetched page {page} ({len(batch)} tickets, {len(normalized)} total so far)")
-
-        if len(batch) < page_size:
+        print(f"  fetched page {page} ({len(batch)} tickets, {len(normalized)} kept so far)")
+        if len(batch) < PAGE_SIZE:
             break
-        page += 1
 
     return normalized, excluded_count
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
-
 def main():
     parser = argparse.ArgumentParser(description="Thread Ticket Volume Report — HaloPSA")
-    parser.add_argument("--days", type=int, default=90, help="Lookback window in days (default: 90)")
-    parser.add_argument(
-        "--exclude-boards", type=str, default=None,
-        help="Comma-separated list of Team names and/or IDs to exclude "
-             "(e.g. an automated-alerts team that shouldn't count as a real ticket)"
-    )
-    parser.add_argument(
-        "--list-boards", action="store_true",
-        help="List all Teams with their IDs and exit (use this to find "
-             "values for --exclude-boards)"
-    )
+    add_common_report_args(parser)
+    parser.add_argument("--list-boards", action="store_true", help="List Teams and exit")
+    parser.add_argument("--list-sources", action="store_true", help="List ticket sources and exit")
     args = parser.parse_args()
 
     print("Thread Ticket Volume Report Tool — HaloPSA")
     print("This runs locally. Your credentials and ticket data never leave this machine.\n")
 
     creds = load_credentials()
-
     print("\nAuthenticating...")
     token = get_access_token(creds)
 
     if args.list_boards:
         teams = fetch_teams(creds, token)
         print("\nTeams in this HaloPSA instance:")
-        for t in sorted(teams, key=lambda t: (t["name"] or "").lower()):
+        for t in sorted(teams, key=lambda x: (x["name"] or "").lower()):
             print(f"  {t['id']:>6}  {t['name']}")
         return
 
-    excluded_boards = parse_board_exclusions(args.exclude_boards)
-    start_date = datetime.now(timezone.utc) - timedelta(days=args.days)
+    if args.list_sources:
+        sources = fetch_sources(creds, token)
+        print("\nTicket sources in this HaloPSA instance:")
+        for s in sorted(sources, key=lambda x: (x["name"] or "").lower()):
+            print(f"  {s['id']:>6}  {s['name']}")
+        return
 
-    print(f"Fetching tickets since {start_date.strftime('%Y-%m-%d')}...")
-    normalized_tickets, excluded_count = fetch_tickets(creds, token, start_date, excluded_boards=excluded_boards)
-    print(f"Retrieved {len(normalized_tickets)} tickets.")
-    if excluded_boards:
-        print(f"Excluded {excluded_count} tickets from team(s): {args.exclude_boards}")
-    print()
+    excluded_tokens = parse_board_exclusions(args.exclude_boards)
+    skip_source_ids = parse_source_exclusions(args.exclude_sources)
+    window = create_monthly_window(args.days)
 
-    counts, names = aggregate_by_customer(normalized_tickets)
-    rows, mapping = anonymize(counts, names)
+    if excluded_tokens:
+        teams = fetch_teams(creds, token)
+        # Halo cannot filter teams in the API query; name/id matching happens while paging.
+        _ = board_api_filter(teams, excluded_tokens)
 
-    report_path = write_report(rows, args.days, psa_name="HaloPSA")
-    mapping_path = write_local_mapping(mapping)
+    print(f"\nFetching tickets for the last {args.days} days...")
+    normalized, excluded_count = fetch_tickets(
+        creds,
+        token,
+        window,
+        excluded_tokens,
+        skip_source_ids,
+        args.exclude_children,
+    )
+    print(f"Retrieved {len(normalized)} tickets.")
+    if excluded_tokens:
+        print(f"Excluded {excluded_count} tickets matching your team filter.")
 
-    print("Done!\n")
+    counts, names, monthly = aggregate_by_customer(normalized)
+    rows, mapping = anonymize(counts, names, monthly)
+
+    report_path = write_report(
+        rows,
+        args.days,
+        psa_name="HaloPSA",
+        msp_name=args.msp_name,
+        monthly_window=window,
+    )
+    mapping_path = write_local_mapping(mapping, msp_name=args.msp_name, days=args.days)
+
+    print("\nDone!\n")
     print(f"  Anonymized report (share this with your Thread rep): {report_path}")
     print(f"  Local-only name mapping (keep this, do NOT share):   {mapping_path}\n")
     print(f"Total customers: {len(rows)}   Total tickets: {sum(r['ticket_count'] for r in rows)}")

@@ -1,116 +1,119 @@
-# ConnectWise Manage connector
+# ConnectWise Manage — ticket report
 
-Validated against a live ConnectWise Manage demo instance — clean run with
-no auth errors, and ticket/customer counts scaled sensibly across multiple
-lookback windows (e.g. 187 tickets over 30 days vs. 413 over 90 days,
-consistent customer count), confirming the date filter behaves correctly.
+Use this script when your PSA is **ConnectWise Manage**. Prefer a wizard? See [`../gui/README.md`](../gui/README.md).
 
-Prefer a point-and-click experience over a terminal? See [gui/README.md](../gui/README.md) — the desktop app walks you through this same setup with in-app instructions and field-by-field help.
+## Before you start
 
-## 1. Generate read-only API credentials in ConnectWise
+You need **ConnectWise admin** access (or someone who has it) to create a **Security Role** and an **API Member**. Allow about **8 minutes**.
 
-**Before you begin**: you'll need **System > Members** access in
-ConnectWise Manage to complete this setup — specifically, permission to
-create API Members and Security Roles. This is admin-level access, not
-something a standard technician login typically has. If you don't see
-**System > Members** in your left-hand menu at all, that's usually a sign
-your own role doesn't include it — ask whoever administers your
-ConnectWise instance to either do this setup or grant you that permission.
+Nothing in ConnectWise is modified by this tool — the API user can only **read** tickets and companies.
 
-You'll need a ConnectWise Manage API member with **read-only access to
-Service Tickets and Companies**. Recommended: create a dedicated API-only
-member rather than reusing a personal login.
+## Step-by-step API setup
 
-Suggested naming (makes it obvious to any admin later what this is and
-that it's safe to remove once the report's generated). Note ConnectWise
-truncates both the Member Name (30 char limit) and Security Role name
-(also ~30 chars) — these fit within that:
+Work in ConnectWise Manage in a browser. After each step, use the **checkpoint** to confirm you are in the right place.
 
-- **Member ID**: `ThreadTixRpt`
-- **Member Name**: `Thread Ticket Report (RO)`
-- **Security Role**: `Thread Ticket Report (RO)`
+### 1. Create a read-only security role
 
-1. In ConnectWise Manage, go to **System > Members > API Members**
-2. Add a new API member using the naming above
-3. Create/assign a security role using the naming above, with exactly these
-   non-None permissions — everything else should stay at **None**:
-   - **Companies > Company Maintenance**: Inquire = **All**
-   - **Service Desk > Service Tickets**: Inquire = **All**
-   - **System > Table Setup**: Inquire = **All** — required only for
-     `--list-boards` / `--exclude-boards` (reading Service Board names).
-     After enabling it, click **Customize** and make sure **Service /
-     Service Board** is checked under "Allow access to these columns" —
-     without this, board lookups fail with a 403 even though Table Setup
-     itself is enabled.
-4. Under that member, go to **API Keys** and generate a Public/Private key pair
+1. **System** → **Security Roles** → **+**.  
+2. **Role ID:** `Thread Ticket Report (RO)` → **Save**. (ConnectWise limits role names to ~30 characters — use this exact text.)
 
-You'll end up with three values: Company ID, Public Key, Private Key,
-plus your ConnectWise **site URL** (e.g. `https://na.myconnectwise.net`).
-(A Client ID is also required by ConnectWise's API, but this tool already
-has one built in — you don't need to register your own.)
+**Checkpoint:** You see a long list of permission modules (Companies, Service Desk, System, …).
 
-**What's the Company ID?** It's the short identifier for your specific
-ConnectWise Manage instance — not your organization's display/business
-name. You'll recognize it as the value you type into the "Company ID"
-field on your own ConnectWise login screen, before your username and
-password. It's usually a single word with no spaces (e.g. `threadgrowth`).
-If you're not sure, ask whoever normally logs into ConnectWise Manage at
-your organization, or check the login page itself.
+### 2. Set permissions (read only)
 
-## 2. Run it
+1. **Companies** → **Company Maintenance:** **Inquire = All**, Add/Edit/Delete = **None**.  
+2. **Service Desk** → **Service Tickets:** **Inquire = All**, Add/Edit/Delete = **None**.  
+3. **System** → **Table Setup:** **Inquire = All**, Add/Edit/Delete = **None**. (Needed to list service boards.)  
+4. All other modules: **None**. → **Save**.
 
-If you haven't already, see the root [README.md](../README.md) first for
-installing Python and downloading this tool.
+**Checkpoint:** Company Maintenance, Service Tickets, and Table Setup show **Inquire = All**.
 
-**macOS:**
-```
-python3 -m pip install -r ../requirements.txt
-python3 cw_ticket_report.py --days 90
-```
+### 3. Allow only the Service Board table
 
-**Windows:**
-```
-python -m pip install -r ../requirements.txt
-python cw_ticket_report.py --days 90
-```
+1. On **Table Setup**, click **Customize**.  
+2. Click **>>** to move everything to **Disallow**.  
+3. Find **Service / Service Board** in Disallow, select it, click **<** to move it to **Allow**.  
+4. **SAVE**.
 
-It'll prompt you for each credential one at a time (Company ID, Public
-Key, Private Key, site URL) — just type or paste each one and press Enter.
+**Checkpoint:** **Allow** lists only **Service / Service Board**.
 
-(Advanced/optional: credentials can also be set as environment variables
-ahead of time to skip the prompts — `CW_COMPANY_ID`, `CW_PUBLIC_KEY`,
-`CW_PRIVATE_KEY`, `CW_SITE_URL`. The syntax for this differs by OS/shell,
-so if you're not sure, just skip this and answer the prompts instead.
-`CW_CLIENT_ID` isn't needed either way — it's built into the script.)
+### 4. Create the API member
 
-## 3. Excluding boards (optional)
+1. **System** → **Members** → open the **API Members** tab (not regular Members).  
+2. **+** → **Member ID** `ThreadTixRpt`, **Member Name** `Thread Ticket Report (RO)`, **Role** = your new role, set Location/BU/Territory to your main ones → **Save**.
 
-If any Service Boards only receive automated alerts (RMM/monitoring
-tickets, not real customer requests), exclude them so they don't inflate
-the ticket counts:
+**Checkpoint:** Tabs include **API Keys**.
 
-```
-python3 cw_ticket_report.py --list-boards
+### 5. Generate keys
+
+1. **API Keys** → **+** → Save.  
+2. Copy **Public Key** and **Private Key** now — the private key is shown **once**.
+
+### 6. Values to use when running the script
+
+| Value | Where it comes from |
+|-------|---------------------|
+| **Site URL** | Pick a **cloud region** (`na`, `eu`, `au`, or `za` `.myconnectwise.net`) or your **self-hosted/custom** `https://` address |
+| **Company ID** | Short ID on the ConnectWise login screen |
+| **Public / Private Key** | From step 5 |
+| **Client ID** | Thread supplies this; override with env `CW_CLIENT_ID` only if Thread asks |
+
+## ConnectWise site address (cloud vs custom)
+
+Most MSPs use ConnectWise **cloud** — choose the region that matches your login page:
+
+- `https://na.myconnectwise.net` (North America)  
+- `https://eu.myconnectwise.net` (Europe)  
+- `https://au.myconnectwise.net` (Australia)  
+- `https://za.myconnectwise.net` (South Africa)  
+
+**Self-hosted or a custom web address:** use that full `https://` URL instead. The **desktop app** has a **Custom address** option with a yellow warning: *only use this if ConnectWise is self-hosted or non-standard; double-check the address; your API keys will be sent to whatever address you enter.* The **command-line script** prints the same warning and continues (use `--yes` to hide the warning in automation). Private-network addresses are allowed for ConnectWise so on-prem installs can work from your LAN.
+
+## Run the script
+
+From the repo root, install once: `pip install -r requirements.txt` (see main [README](../README.md)).
+
+**macOS**
+
+```bash
+cd connectwise
+python3 cw_ticket_report.py --msp-name "Your MSP Name"
 ```
 
-This prints every Service Board with its ID, e.g.:
+**Windows**
 
-```
-     5  Automated Alerts
-     1  Help Desk
-     3  Onboarding
-```
-
-Then re-run with `--exclude-boards`, using either the name or the ID
-(comma-separate multiple boards; mixing names and IDs is fine):
-
-```
-python3 cw_ticket_report.py --days 90 --exclude-boards "Automated Alerts"
-python3 cw_ticket_report.py --days 90 --exclude-boards "5,Onboarding"
+```text
+cd connectwise
+python cw_ticket_report.py --msp-name "Your MSP Name"
 ```
 
-## 4. Output
+### Useful flags
 
-- `thread_ticket_report.csv` — anonymized, safe to share with your Thread rep
-- `local_only_customer_mapping.csv` — real customer names behind each label.
-  **Keep this. Do not share it.**
+```text
+--days 365                  # default: trailing 365 days
+--exclude-boards "Alerts"   # comma-separated board names or IDs
+--list-boards                 # print board list and exit
+--exclude-children            # skip child tickets
+--exclude-sources "3,5"       # see --list-sources
+--list-sources
+--yes                     # skip the custom-site warning (CLI only)
+```
+
+When prompted for site address, enter a list number, paste a cloud URL, or choose custom.
+
+### Environment variables (optional)
+
+Set these to skip prompts:
+
+- `CW_COMPANY_ID`, `CW_PUBLIC_KEY`, `CW_PRIVATE_KEY`, `CW_SITE_URL`, `CW_CLIENT_ID`
+
+## Output
+
+Two files in the current folder — see the main [README](../README.md).
+
+## If something goes wrong
+
+- **403 loading boards:** Repeat step 3 (Service / Service Board in Allow).  
+- **No API Members tab:** Your login lacks System → Members rights.  
+- **Invalid site URL:** Must start with `https://` and be only the host (no `/v4_6_release` path).  
+- **401:** Wrong Company ID or key pair.

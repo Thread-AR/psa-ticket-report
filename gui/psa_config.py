@@ -12,9 +12,12 @@ sync if those READMEs change, especially the permission gotchas.
 """
 
 import os
+import sys
 
 GUI_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(GUI_DIR)
+sys.path.insert(0, REPO_ROOT)
+from shared.allowed_urls import CW_CLOUD_URLS, CW_CUSTOM_SITE_WARNING
 
 PSA_CONFIGS = {
     "connectwise": {
@@ -79,11 +82,12 @@ PSA_CONFIGS = {
             },
             {
                 "key": "CW_SITE_URL",
-                "label": "Site base URL",
+                "label": "ConnectWise site address",
                 "secret": False,
-                "placeholder": "https://na.myconnectwise.net",
-                "help": "Your ConnectWise Manage web address — the URL you "
-                        "normally go to log in.",
+                "field_type": "connectwise_site",
+                "help": "Choose the cloud region you normally log into. "
+                        "Pick Custom only if your company hosts ConnectWise "
+                        "or uses a non-standard web address.",
             },
         ],
     },
@@ -238,7 +242,7 @@ def get_config(psa_key):
 
 def list_psas():
     """Returns the PSA list shape the front end needs, without exposing script_path."""
-    return [
+    out = [
         {
             "key": key,
             "label": cfg["label"],
@@ -253,9 +257,17 @@ def list_psas():
                     "optional": f.get("optional", False),
                     "placeholder": f.get("placeholder", ""),
                     "help": f.get("help", ""),
+                    "field_type": f.get("field_type", "text"),
                 }
                 for f in cfg["fields"]
             ],
         }
         for key, cfg in PSA_CONFIGS.items()
     ]
+    for entry in out:
+        if entry["key"] == "connectwise":
+            entry["cw_cloud_urls"] = [
+                {"value": url, "label": label} for url, label in CW_CLOUD_URLS
+            ]
+            entry["cw_custom_warning"] = CW_CUSTOM_SITE_WARNING
+    return out
