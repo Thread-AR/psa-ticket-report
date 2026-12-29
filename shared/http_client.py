@@ -8,12 +8,7 @@ from urllib.parse import urlparse
 
 import requests
 
-from shared.allowed_urls import (
-    CW_ALLOWED_HOSTS,
-    CW_SITE_URL_MESSAGE,
-    HALO_HOST_PATTERN,
-    HALO_BASE_URL_MESSAGE,
-)
+from shared.allowed_urls import HALO_HOST_PATTERN, HALO_BASE_URL_MESSAGE
 from shared.ssrf import SsrfError, assert_public_host
 
 RETRYABLE = {429, 500, 502, 503, 504}
@@ -38,8 +33,9 @@ def scrub_secrets(text: str, secrets: list[str]) -> str:
 
 def _guard_hostname(hostname: str, psa: str) -> None:
     host = hostname.lower()
-    if psa == "connectwise" and host not in CW_ALLOWED_HOSTS:
-        raise PsaHttpError(CW_SITE_URL_MESSAGE)
+    # ConnectWise may be self-hosted on a LAN; only the user-chosen HTTPS origin is contacted.
+    if psa == "connectwise":
+        return
     if psa == "halo" and (len(host) > 253 or not HALO_HOST_PATTERN.match(host)):
         raise PsaHttpError(HALO_BASE_URL_MESSAGE)
     if psa == "autotask":

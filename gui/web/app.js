@@ -23,6 +23,7 @@ const state = {
   manualBoardsText: "",
   outputDir: null,
   running: false,
+  cwSiteCustom: false,
 };
 
 function api() {
@@ -134,6 +135,62 @@ function renderCredentialsForm() {
       help.className = "field-help";
       help.textContent = field.help;
       wrap.appendChild(help);
+    }
+
+    if (field.field_type === "connectwise_site") {
+      const cloud = state.psaCfg.cw_cloud_urls || [];
+      const select = document.createElement("select");
+      select.className = "text-input";
+      select.dataset.key = field.key;
+      cloud.forEach((opt) => {
+        const o = document.createElement("option");
+        o.value = opt.value;
+        o.textContent = `${opt.label}`;
+        select.appendChild(o);
+      });
+      const customOpt = document.createElement("option");
+      customOpt.value = "__custom__";
+      customOpt.textContent = "Custom address (self-hosted or other)";
+      select.appendChild(customOpt);
+
+      const customBlock = document.createElement("div");
+      customBlock.className = "cw-custom-block";
+      const warn = document.createElement("p");
+      warn.className = "field-warning";
+      warn.textContent = state.psaCfg.cw_custom_warning || "";
+      const customInput = document.createElement("input");
+      customInput.type = "text";
+      customInput.className = "text-input";
+      customInput.placeholder = "https://your-connectwise-server.example";
+      customBlock.appendChild(warn);
+      customBlock.appendChild(customInput);
+
+      function syncCwSite() {
+        state.cwSiteCustom = select.value === "__custom__";
+        customBlock.style.display = state.cwSiteCustom ? "" : "none";
+        if (state.cwSiteCustom) {
+          state.creds[field.key] = customInput.value.trim();
+        } else {
+          state.creds[field.key] = select.value;
+        }
+        updateCredsContinueState();
+      }
+
+      const existing = (state.creds[field.key] || "").trim();
+      const preset = cloud.find((c) => c.value === existing);
+      if (existing && !preset) {
+        select.value = "__custom__";
+        customInput.value = existing;
+      } else if (preset) {
+        select.value = preset.value;
+      }
+      select.addEventListener("change", syncCwSite);
+      customInput.addEventListener("input", syncCwSite);
+      wrap.appendChild(select);
+      wrap.appendChild(customBlock);
+      syncCwSite();
+      form.appendChild(wrap);
+      return;
     }
 
     const input = document.createElement("input");

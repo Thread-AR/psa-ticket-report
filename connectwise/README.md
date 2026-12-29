@@ -53,10 +53,21 @@ Work in ConnectWise Manage in a browser. After each step, use the **checkpoint**
 
 | Value | Where it comes from |
 |-------|---------------------|
-| **Site URL** | Login URL host, e.g. `https://na.myconnectwise.net` (na, eu, au, or za only) |
+| **Site URL** | Pick a **cloud region** (`na`, `eu`, `au`, or `za` `.myconnectwise.net`) or your **self-hosted/custom** `https://` address |
 | **Company ID** | Short ID on the ConnectWise login screen |
 | **Public / Private Key** | From step 5 |
 | **Client ID** | Thread supplies this; override with env `CW_CLIENT_ID` only if Thread asks |
+
+## ConnectWise site address (cloud vs custom)
+
+Most MSPs use ConnectWise **cloud** — choose the region that matches your login page:
+
+- `https://na.myconnectwise.net` (North America)  
+- `https://eu.myconnectwise.net` (Europe)  
+- `https://au.myconnectwise.net` (Australia)  
+- `https://za.myconnectwise.net` (South Africa)  
+
+**Self-hosted or a custom web address:** use that full `https://` URL instead. The **desktop app** has a **Custom address** option with a yellow warning: *only use this if ConnectWise is self-hosted or non-standard; double-check the address; your API keys will be sent to whatever address you enter.* The **command-line script** prints the same warning and continues (use `--yes` to hide the warning in automation). Private-network addresses are allowed for ConnectWise so on-prem installs can work from your LAN.
 
 ## Run the script
 
@@ -85,7 +96,10 @@ python cw_ticket_report.py --msp-name "Your MSP Name"
 --exclude-children            # skip child tickets
 --exclude-sources "3,5"       # see --list-sources
 --list-sources
+--yes                     # skip the custom-site warning (CLI only)
 ```
+
+When prompted for site address, enter a list number, paste a cloud URL, or choose custom.
 
 ### Environment variables (optional)
 
@@ -101,5 +115,5 @@ Two files in the current folder — see the main [README](../README.md).
 
 - **403 loading boards:** Repeat step 3 (Service / Service Board in Allow).  
 - **No API Members tab:** Your login lacks System → Members rights.  
-- **Site URL rejected:** Must be `https://na|eu|au|za.myconnectwise.net` exactly.  
+- **Invalid site URL:** Must start with `https://` and be only the host (no `/v4_6_release` path).  
 - **401:** Wrong Company ID or key pair.

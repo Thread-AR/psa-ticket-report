@@ -81,7 +81,7 @@ python3 -m pip install -r requirements.txt
 
 ## Desktop app (optional)
 
-If you prefer a wizard instead of typing commands, use the desktop app. See [`gui/README.md`](gui/README.md). It runs the **same** scripts and produces the **same** CSV files. Default lookback is **365 days** (one year), matching Thread’s web report tool.
+If you prefer a wizard instead of typing commands, use the desktop app. See [`gui/README.md`](gui/README.md). It runs the **same** scripts and produces the **same** CSV files. For **ConnectWise**, pick your **cloud region** from a dropdown or **Custom address** (with a clear warning if you self-host). Default lookback is **365 days** (one year), matching Thread’s web report tool.
 
 ---
 
@@ -145,7 +145,7 @@ Detailed step-by-step instructions with checkpoints are in each PSA’s README. 
 
 - **Role:** `Thread Ticket Report (RO)` — Companies → Company Maintenance **Inquire = All**; Service Desk → Service Tickets **Inquire = All**; System → Table Setup **Inquire = All**, Customize → allow only **Service / Service Board**; everything else **None**.  
 - **API member:** System → Members → **API Members** tab → new member → API Keys → copy **Public** and **Private** keys (private key shown once).  
-- **You will need:** Site URL (one of `na`, `eu`, `au`, or `za` `.myconnectwise.net`), Company ID, Public Key, Private Key.
+- **You will need:** Site URL (cloud region or custom self-hosted `https://` address), Company ID, Public Key, Private Key.
 
 ### Autotask
 
@@ -195,7 +195,7 @@ Send **`thread_ticket_report.csv`** to your Thread rep (email or whatever channe
 | `'python' is not recognized` / `command not found` | Install Python; on Windows enable **Add to PATH**; use `python3` on macOS if `python` fails |
 | `No module named requests` | Run `pip install -r requirements.txt` from the repo root |
 | **401 / 403** from PSA | Re-copy keys with no extra spaces; confirm the API user is read-only but has ticket + company access per the checklist |
-| ConnectWise **site URL rejected** | Use exactly `https://na.myconnectwise.net`, `eu`, `au`, or `za` — not a custom hostname |
+| ConnectWise **invalid site URL** | Must be `https://` with no path (e.g. not `…/v4_6_release`). In the **desktop app**, pick your cloud region or **Custom address**. For custom/self-hosted, read the yellow warning — keys go only to the address you enter |
 | Halo **URL rejected** | URL must be `https://something.halopsa.com` with nothing after the hostname |
 | **Board list empty** (Halo) | Assign at least one Team or Department to the agent role |
 | **Board list 403** (ConnectWise) | Table Setup → Customize → allow **Service / Service Board** |
@@ -208,7 +208,7 @@ Error messages are intentionally **generic** (no raw API response bodies) so sec
 
 ## Security and privacy
 
-- Scripts contact **only your PSA’s HTTPS API** on allowlisted hosts (ConnectWise cloud regions, `*.halopsa.com`, or your Autotask zone from Autotask’s own lookup).  
+- Scripts contact **only your PSA’s HTTPS API**. **ConnectWise:** you choose the address (standard cloud regions or your own self-hosted URL). **Halo:** `*.halopsa.com` only. **Autotask:** your zone from Autotask’s lookup, on `*.autotask.net`.  
 - **HTTPS only**; redirects to another host are refused.  
 - Autotask **pagination links** are validated so they cannot point at another server.  
 - Credentials are read from your keyboard or environment variables — they are **not** written into the CSV files.  

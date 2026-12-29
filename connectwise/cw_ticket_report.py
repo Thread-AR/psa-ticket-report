@@ -14,7 +14,11 @@ import sys
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
 
-from shared.allowed_urls import CW_CLOUD_URLS, cw_canonical_site_url, cw_site_url_problem
+from shared.allowed_urls import (
+    CW_CLOUD_URLS,
+    cw_canonical_site_url,
+    warn_if_non_standard_connectwise_site,
+)
 from shared.board_filters import board_api_filter, numeric_ids, source_api_filter
 from shared.cli_common import add_common_report_args
 from shared.http_client import psa_request
@@ -40,21 +44,35 @@ def _iso_z(value: str) -> str:
     return re.sub(r"\.\d+Z$", "Z", value.replace(".000Z", "Z"))
 
 
-def load_credentials():
+def load_credentials(*, quiet_custom_warning: bool = False):
     company_id = os.environ.get("CW_COMPANY_ID") or input("ConnectWise Company ID: ").strip()
     public_key = os.environ.get("CW_PUBLIC_KEY") or input("ConnectWise API Public Key: ").strip()
     private_key = os.environ.get("CW_PRIVATE_KEY") or getpass.getpass("ConnectWise API Private Key: ").strip()
     client_id = os.environ.get("CW_CLIENT_ID", DEFAULT_CLIENT_ID)
     raw_site = os.environ.get("CW_SITE_URL")
     if not raw_site:
-        print("\nConnectWise cloud region (site URL):")
-        for url, label in CW_CLOUD_URLS:
-            print(f"  {label}")
-        raw_site = input("\nSite URL (e.g. https://na.myconnectwise.net): ").strip()
-    problem = cw_site_url_problem(raw_site)
-    if problem:
-        raise SystemExit(problem)
+        print("\nConnectWise site address:")
+        for i, (url, label) in enumerate(CW_CLOUD_URLS, start=1):
+            print(f"  {i}. {label}")
+            print(f"     {url}")
+        custom_num = len(CW_CLOUD_URLS) + 1
+        print(f"  {custom_num}. Custom address (self-hosted or non-standard URL)")
+        choice = input(
+            "\nEnter a number from the list, or paste your full https:// site address: "
+        ).strip()
+        if choice.isdigit():
+            n = int(choice)
+            if 1 <= n <= len(CW_CLOUD_URLS):
+                raw_site = CW_CLOUD_URLS[n - 1][0]
+            elif n == custom_num:
+                raw_site = input("Custom ConnectWise site URL (https://…): ").strip()
+            else:
+                raise SystemExit("Invalid selection.")
+        else:
+            raw_site = choice
+
     site_url = cw_canonical_site_url(raw_site)
+    warn_if_non_standard_connectwise_site(site_url, quiet=quiet_custom_warning)
 
     return {
         "company_id": company_id,
@@ -235,12 +253,17 @@ def main():
         action="store_true",
         help="List ticket sources with IDs and exit",
     )
+    parser.add_argument(
+        "--yes",
+        action="store_true",
+        help="Do not print the extra warning for non-standard ConnectWise site addresses",
+    )
     args = parser.parse_args()
 
     print("Thread Ticket Volume Report Tool — ConnectWise Manage")
     print("This runs locally. Your credentials and ticket data never leave this machine.\n")
 
-    creds = load_credentials()
+    creds = load_credentials(quiet_custom_warning=args.yes)
     secrets = secret_values(creds)
 
     if args.list_boards:
