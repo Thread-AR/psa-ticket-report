@@ -1,116 +1,78 @@
-# HaloPSA connector
+# HaloPSA — ticket report
 
-Validated against a live HaloPSA demo instance — the permission set below
-is the exact minimal configuration confirmed to work (record counts were
-cross-checked across multiple lookback windows to confirm the date filter
-behaves correctly).
+Use this script when your PSA is **HaloPSA**. See [`../gui/README.md`](../gui/README.md) for the optional desktop wizard.
 
-Prefer a point-and-click experience over a terminal? See [gui/README.md](../gui/README.md) — the desktop app walks you through this same setup with in-app instructions and field-by-field help.
+## Before you start
 
-## 1. Create a read-only API application in HaloPSA
+You need **Configuration** and **Teams & Agents** admin rights in Halo. Allow about **8 minutes**.
 
-**Before you begin**: you'll need admin-level access to **Configuration**
-in HaloPSA — specifically to **Integrations > HaloPSA API** and **Teams >
-Roles/Agents** — to complete this setup. A standard agent login typically
-won't have this. If you can't see these areas, ask whoever administers
-your HaloPSA instance to either do this setup or grant you access.
+## Step-by-step API setup
 
-Suggested naming (makes it obvious to any admin later what this is and
-that it's safe to remove once the report's generated):
+### 1. Create an API-only agent
 
-- **Application Name**: `Thread Ticket Report (Read-Only)`
-- **Agent Name**: `Thread Ticket Report Agent (Read-Only)`
+1. **Configuration** (gear) → **Teams & Agents** → **Agents** → **New**.  
+2. Name: **Thread Ticket Report Agent (Read-Only)**.  
+3. Check **API-only agent** → **Save**.
 
-1. In HaloPSA, go to **Configuration > Integrations > HaloPSA API**.
-2. Click **View Applications**, then add a new application using the name above.
-3. Give it a login type of **Client ID and Secret (Services)**.
-4. Create a dedicated **Agent** (using the agent name above) — check the
-   **API-only agent** box, since this agent only exists to scope
-   permissions and never logs into the UI.
-5. Assign that agent a custom Role with this exact configuration:
+**Checkpoint:** Agent appears with API-only checked.
 
-   **Departments & Teams tab**
-   - Teams / Departments: leaving both fully empty works fine for ticket
-     and customer reading, but breaks `--list-boards` — `GET api/Team`
-     returns an empty list for this Agent no matter what. The fix is to
-     assign **just one** Team *or* one Department (either is enough,
-     doesn't matter which) — e.g. your main support department. Oddly,
-     assigning a single item unlocks the *full* team list in the
-     response; you don't need to assign every team/department.
-   - Membership level to all Departments: **View all** (can view all
-     tickets in all departments)
+### 2. Create and assign a read-only role
 
-   **Permissions tab**
-   - Feature access > Ticket access level: **Read Only**
-   - Feature access > Customers access level: **Read Only**
-   - Ticket permissions > Can view Tickets that are assigned to other
-     Agents: **Yes**
-   - Client restrictions > Allow use of all Customers: **Yes**
+1. **Configuration** → **Teams & Agents** → **Roles** → **New** (dedicated role — do not reuse Admin).  
+2. **Permissions:** Ticket access **Read Only**, Customers **Read Only**, **Can view Tickets assigned to other Agents** = Yes, **Allow use of all Customers** = Yes, **Membership level to all Departments** = View all.  
+3. Under **Departments & Teams**, assign **exactly one** Team **or** one Department (required for `--list-boards` to return teams).  
+4. Save role → assign it to your API-only agent → **Save**.
 
-6. On the Application itself, enable the `read.tickets` and
-   `read.customers` permissions.
-7. Save, then copy the generated **Client ID** and **Client Secret**.
+**Checkpoint:** Agent has one team/dept and Read Only on tickets/customers.
 
-Note: the Application's own permission checkboxes (step 6) and the Agent's
-Role (step 5) are two separate layers — missing either one causes a 403
-even if the other is fully configured.
+### 3. Register an API application
 
-## 2. Run it
+1. **Configuration** → **Integrations** → **Halo API** → **View Applications** → **New**.  
+2. **Application Name:** `Thread Ticket Report (Read-Only)`  
+3. **Authentication:** Client ID and Secret (Services), **Agent** = your API-only agent.  
+4. **Permissions** tab: enable only **read.tickets** and **read.customers** → **Save**.  
+5. Copy **Client ID** and **Client Secret**.
 
-If you haven't already, see the root [README.md](../README.md) first for
-installing Python and downloading this tool.
+**Checkpoint:** Only those two scopes are enabled.
 
-**macOS:**
-```
-python3 -m pip install -r ../requirements.txt
-python3 halo_ticket_report.py --days 90
+### 4. Values for the script
+
+| Value | Example |
+|-------|---------|
+| **Site URL** | `https://yourcompany.halopsa.com` (no `/api` or trailing path) |
+| **Client ID / Secret** | From step 3 |
+| **Tenant** | Only some multi-tenant hosts — leave blank if unsure (`HALO_TENANT`) |
+
+## Run the script
+
+**macOS**
+
+```bash
+cd halo
+python3 halo_ticket_report.py --msp-name "Your MSP Name"
 ```
 
-**Windows:**
-```
-python -m pip install -r ../requirements.txt
-python halo_ticket_report.py --days 90
-```
+**Windows**
 
-It'll prompt you for each credential one at a time (base URL, Client ID,
-Client Secret) — just type or paste each one and press Enter.
-
-(Advanced/optional: credentials can also be set as environment variables
-ahead of time to skip the prompts — `HALO_BASE_URL`, `HALO_CLIENT_ID`,
-`HALO_CLIENT_SECRET`. The syntax for this differs by OS/shell, so if
-you're not sure, just skip this and answer the prompts instead.
-`HALO_TENANT` and `HALO_SCOPE` are additional optional overrides — only
-set `HALO_TENANT` if your instance uses a shared multi-tenant auth server
-(uncommon), and `HALO_SCOPE` defaults to `all`.)
-
-## 3. Excluding teams (optional)
-
-If any Teams only receive automated alerts (RMM/monitoring tickets, not
-real customer requests), exclude them so they don't inflate the ticket
-counts:
-
-```
-python3 halo_ticket_report.py --list-boards
+```text
+cd halo
+python halo_ticket_report.py --msp-name "Your MSP Name"
 ```
 
-This prints every Team with its ID, e.g.:
+### Useful flags
 
-```
-     5  Automated Alerts
-     1  Help Desk
-     3  Onboarding
-```
+`--days`, `--exclude-boards` (teams), `--list-boards`, `--exclude-children`, `--exclude-sources`, `--list-sources`.
 
-Then re-run with `--exclude-boards`, using either the name or the ID
-(comma-separate multiple teams; mixing names and IDs is fine):
+### Environment variables
 
-```
-python3 halo_ticket_report.py --days 90 --exclude-boards "Automated Alerts"
-python3 halo_ticket_report.py --days 90 --exclude-boards "5,Onboarding"
-```
+- `HALO_BASE_URL`, `HALO_CLIENT_ID`, `HALO_CLIENT_SECRET`, optional `HALO_TENANT`, `HALO_SCOPE`
 
-## 4. Output
+## Output
 
-- `thread_ticket_report.csv` — anonymized, safe to share with your Thread rep
-- `local_only_customer_mapping.csv` — real customer names behind each label.
-  **Keep this. Do not share it.**
+See main [README](../README.md).
+
+## If something goes wrong
+
+- **Empty team list:** Assign at least one Team or Department to the role (step 2).  
+- **401 on token:** Check application permissions **and** agent role — both layers are required.  
+- **URL rejected:** Must be `https://….halopsa.com` only.

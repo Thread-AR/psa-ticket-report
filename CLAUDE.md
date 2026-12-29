@@ -23,7 +23,7 @@ cd connectwise   # or autotask, or halo
 python cw_ticket_report.py --days 90   # or autotask_ticket_report.py / halo_ticket_report.py
 ```
 
-There is no test suite, linter, or build step in this repo currently.
+Run tests from the repo root: `python3 -m unittest discover -s tests` (after `pip install -r requirements.txt`). There is no separate linter or build step.
 
 Credentials can be passed via environment variables to skip interactive
 prompts (see each PSA folder's README for the exact variable names).

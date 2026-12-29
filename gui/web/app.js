@@ -15,7 +15,7 @@ const state = {
   psaKey: null,
   psaCfg: null,
   creds: {},
-  days: 90,
+  days: 365,
   boards: [],
   selectedBoardIds: new Set(),
   boardsLoaded: false,
@@ -328,7 +328,7 @@ window.appendLog = function (line) {
 };
 
 async function generateReport() {
-  state.days = parseInt($("#daysInput").value, 10) || 90;
+  state.days = parseInt($("#daysInput").value, 10) || 365;
   const excluded = excludedBoardsValue();
 
   $("#logPanel").textContent = "";

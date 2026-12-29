@@ -1,44 +1,41 @@
 #!/usr/bin/env python3
 """
 Thread Ticket Volume Report — Autotask connector
-------------------------------------------------------------
-Runs entirely on your machine. Uses a read-only Autotask API user
-(Username + Secret) plus an API Integration Code, all of which YOU
-generate and control. Nothing is sent to Thread — this script only
-talks to your own Autotask instance and writes a local report to disk.
-
-Usage:
-    python autotask_ticket_report.py --days 90
 """
+
+from __future__ import annotations
 
 import argparse
 import getpass
 import os
 import sys
-from datetime import datetime, timedelta, timezone
+from urllib.parse import quote
 
-import requests
-
-# Allow running this script directly from the autotask/ folder while
-# still reaching shared/report_utils.py one level up.
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from shared.board_filters import board_api_filter, source_api_filter
+from shared.cli_common import add_common_report_args
+from shared.http_client import (
+    autotask_cursor_problem,
+    autotask_zone_ok,
+    psa_request,
+)
+from shared.monthly_sizing import create_monthly_window, ticket_created_at
 from shared.report_utils import (
     aggregate_by_customer,
     anonymize,
-    write_report,
-    write_local_mapping,
-    parse_board_exclusions,
     is_board_excluded,
+    parse_board_exclusions,
+    parse_source_exclusions,
+    write_local_mapping,
+    write_report,
 )
-
 
 ZONE_LOOKUP_URL = "https://webservices.autotask.net/atservicesrest/v1.0/zoneInformation"
 COMPANY_ID_BATCH_SIZE = 200
+MAX_PAGES = 3000
+PAGE_SIZE = 500
 
-
-# ---------------------------------------------------------------------------
-# Config / credential handling
-# ---------------------------------------------------------------------------
 
 def load_credentials():
     username = os.environ.get("AUTOTASK_USERNAME") or input("Autotask API Username: ").strip()
@@ -46,12 +43,11 @@ def load_credentials():
     integration_code = os.environ.get("AUTOTASK_INTEGRATION_CODE") or input(
         "Autotask API Integration Code: "
     ).strip()
+    return {"username": username, "secret": secret, "integration_code": integration_code}
 
-    return {
-        "username": username,
-        "secret": secret,
-        "integration_code": integration_code,
-    }
+
+def secret_values(creds):
+    return [creds["secret"], creds["username"], creds["integration_code"]]
 
 
 def build_auth_headers(creds):
@@ -64,212 +60,244 @@ def build_auth_headers(creds):
     }
 
 
-# ---------------------------------------------------------------------------
-# API calls
-# ---------------------------------------------------------------------------
-
 def get_zone_base_url(creds):
-    """
-    Autotask's REST API is split across multiple physical zones. Every
-    integration must resolve the correct zone-specific base URL for this
-    account before making any other call. This lookup itself is
-    unauthenticated (it only needs to know the username's domain).
-    """
-    resp = requests.get(ZONE_LOOKUP_URL, params={"user": creds["username"]}, timeout=30)
-    if resp.status_code == 401:
-        raise SystemExit("Zone lookup failed (401). Double-check your Autotask API Username.")
-    resp.raise_for_status()
-
+    url = f"{ZONE_LOOKUP_URL}?user={quote(creds['username'])}"
+    resp = psa_request("GET", url, psa="autotask", secrets=secret_values(creds))
     zone_url = resp.json().get("url")
     if not zone_url:
-        raise SystemExit(f"No zone URL in response from {ZONE_LOOKUP_URL}: {resp.text}")
-    return zone_url.rstrip("/")
+        raise SystemExit("Autotask did not return a zone for this API user.")
+    return autotask_zone_ok(zone_url.rstrip("/")) + "/v1.0"
 
 
-def fetch_tickets(creds, base_url, start_date, page_size=500):
-    """
-    Pulls raw ticket records created on/after start_date, paginating via
-    the API's own nextPageUrl until exhausted. Returns a list of dicts with
-    (at least) "id", "companyID", and "createDate".
-    """
-    headers = build_auth_headers(creds)
-    url = f"{base_url}/v1.0/Tickets/query"
-    body = {
-        "MaxRecords": page_size,
-        "filter": [
-            {"op": "gte", "field": "createDate", "value": start_date.strftime("%Y-%m-%dT%H:%M:%SZ")}
-        ],
+def numeric_ids(ids):
+    return [int(i) for i in ids if str(i).isdigit()]
+
+
+def ticket_filter_body(window, filters):
+    conditions = [
+        {"op": "gte", "field": "createDate", "value": window["start"]},
+        {"op": "lt", "field": "createDate", "value": window["end"]},
+    ]
+    include = numeric_ids(filters.get("include_board_ids") or [])
+    exclude = numeric_ids(filters.get("exclude_board_ids") or [])
+    if include:
+        conditions.append({"op": "in", "field": "queueID", "value": include})
+    elif exclude:
+        conditions.append({"op": "notIn", "field": "queueID", "value": exclude})
+    inc_src = numeric_ids(filters.get("include_source_ids") or [])
+    exc_src = numeric_ids(filters.get("exclude_source_ids") or [])
+    if inc_src:
+        conditions.append({"op": "in", "field": "source", "value": inc_src})
+    elif exc_src:
+        conditions.append(
+            {
+                "op": "or",
+                "items": [
+                    {"op": "notIn", "field": "source", "value": exc_src},
+                    {"op": "notExist", "field": "source"},
+                ],
+            }
+        )
+    if filters.get("exclude_children"):
+        conditions.append({"op": "notExist", "field": "problemTicketID"})
+    return {
+        "MaxRecords": PAGE_SIZE,
+        "IncludeFields": ["id", "companyID", "queueID", "problemTicketID", "source", "createDate"],
+        "Filter": conditions,
     }
-
-    tickets = []
-    while url:
-        # Autotask's pagination contract: continue with the same HTTP method
-        # AND the same original filter body on every paging call — its docs
-        # say "do not change the query method... or any filter criteria
-        # while using paging URLs" and "you should only provide the
-        # original filter when calling them." The paging cursor itself
-        # lives in nextPageUrl's query string, not the body. A GET here
-        # 405s, and an empty body on page 2+ silently violates "original
-        # filter" above.
-        resp = requests.post(url, headers=headers, json=body, timeout=30)
-
-        if resp.status_code == 401:
-            raise SystemExit(
-                "Authentication failed (401). Double-check your Username, Secret, and "
-                "Integration Code."
-            )
-        if resp.status_code == 403:
-            raise SystemExit(
-                "Access forbidden (403). The API user likely needs read access to "
-                "Tickets and Companies."
-            )
-        resp.raise_for_status()
-
-        page = resp.json()
-        batch = page.get("items", [])
-        tickets.extend(batch)
-        print(f"  fetched page ({len(batch)} tickets, {len(tickets)} total so far)")
-
-        url = (page.get("pageDetails") or {}).get("nextPageUrl")
-
-    return tickets
 
 
 def fetch_queues(creds, base_url):
-    """
-    Returns every Ticket Queue as [{"id": ..., "name": ...}, ...]. Autotask
-    doesn't expose a standalone Queues entity — queue names live as
-    picklist values on the Ticket entity's queueID field, retrieved via
-    entity field metadata. Used by --list-boards (to help a prospect find
-    the queue to exclude) and to resolve queue names for --exclude-boards
-    matching by name.
-    """
     headers = build_auth_headers(creds)
-    url = f"{base_url}/v1.0/Tickets/entityInformation/fields"
-    resp = requests.get(url, headers=headers, timeout=30)
-    resp.raise_for_status()
-
+    url = f"{base_url}/Tickets/entityInformation/fields"
+    resp = psa_request("GET", url, psa="autotask", headers=headers, secrets=secret_values(creds))
     fields = resp.json().get("fields", [])
-    queue_field = next((f for f in fields if f.get("name") == "queueID"), None)
+    queue_field = next((f for f in fields if (f.get("name") or "").lower() == "queueid"), None)
     if not queue_field:
         return []
     return [
-        {"id": v["value"], "name": v.get("label")}
+        {"id": str(v["value"]), "name": v.get("label")}
         for v in queue_field.get("picklistValues", [])
+        if v.get("isActive", True) is not False
     ]
 
 
-def filter_tickets_by_board(raw_tickets, excluded_boards, queue_names):
-    """
-    Drops tickets whose queueID matches excluded_boards (by ID or by name,
-    via the queue_names id->name lookup). Returns (kept_tickets, excluded_count).
-    """
-    if not excluded_boards:
-        return raw_tickets, 0
-
-    kept = []
-    excluded_count = 0
-    for t in raw_tickets:
-        qid = t.get("queueID")
-        if is_board_excluded(qid, queue_names.get(qid), excluded_boards):
-            excluded_count += 1
-            continue
-        kept.append(t)
-    return kept, excluded_count
+def fetch_sources(creds, base_url):
+    headers = build_auth_headers(creds)
+    url = f"{base_url}/Tickets/entityInformation/fields"
+    resp = psa_request("GET", url, psa="autotask", headers=headers, secrets=secret_values(creds))
+    fields = resp.json().get("fields", [])
+    field = next((f for f in fields if (f.get("name") or "").lower() == "source"), None)
+    if not field:
+        return []
+    return [
+        {"id": str(v["value"]), "name": v.get("label")}
+        for v in field.get("picklistValues", [])
+        if v.get("isActive", True) is not False
+    ]
 
 
 def fetch_company_names(creds, base_url, company_ids):
-    """
-    Resolves company (customer) display names for a set of companyIDs.
-    Autotask's Tickets entity only carries the numeric companyID — the
-    name lives on the separate Companies entity — so this batches lookups
-    via an "in" filter (chunked, since Autotask limits filter list size).
-    """
     headers = build_auth_headers(creds)
-    url = f"{base_url}/v1.0/Companies/query"
-
+    url = f"{base_url}/Companies/query"
     names = {}
     company_ids = sorted(company_ids)
     for i in range(0, len(company_ids), COMPANY_ID_BATCH_SIZE):
-        chunk = company_ids[i:i + COMPANY_ID_BATCH_SIZE]
-        body = {"filter": [{"op": "in", "field": "id", "value": chunk}]}
-
-        resp = requests.post(url, headers=headers, json=body, timeout=30)
-        resp.raise_for_status()
-
+        chunk = company_ids[i : i + COMPANY_ID_BATCH_SIZE]
+        body = {
+            "MaxRecords": COMPANY_ID_BATCH_SIZE,
+            "IncludeFields": ["id", "companyName"],
+            "Filter": [{"op": "in", "field": "id", "value": chunk}],
+        }
+        resp = psa_request(
+            "POST", url, psa="autotask", headers=headers, json=body, secrets=secret_values(creds)
+        )
         for company in resp.json().get("items", []):
             names[company["id"]] = company.get("companyName")
-
     return names
 
 
-# ---------------------------------------------------------------------------
-# Main
-# ---------------------------------------------------------------------------
+def fetch_tickets(creds, base_url, window, filters, excluded_names, queue_names, skip_source_ids, only_source_ids):
+    headers = build_auth_headers(creds)
+    body = ticket_filter_body(window, filters)
+    url = f"{base_url}/Tickets/query"
+    normalized = []
+    excluded_board_count = 0
+    page = 0
+
+    while url:
+        page += 1
+        if page > MAX_PAGES:
+            raise SystemExit(
+                f"Stopped after {MAX_PAGES:,} pages so the report does not run forever. "
+                "Try fewer days or more queue exclusions."
+            )
+        if page > 1:
+            problem = autotask_cursor_problem(url, base_url)
+            if problem:
+                raise SystemExit("Could not follow Autotask pagination safely.")
+
+        resp = psa_request(
+            "POST", url, psa="autotask", headers=headers, json=body, secrets=secret_values(creds)
+        )
+        page_json = resp.json()
+        batch = page_json.get("items", [])
+        company_ids = {
+            t["companyID"] for t in batch if t.get("companyID") is not None
+        }
+        names_by_id = fetch_company_names(creds, base_url, company_ids) if company_ids else {}
+
+        for t in batch:
+            qid = t.get("queueID")
+            qname = queue_names.get(qid) or queue_names.get(str(qid))
+            if excluded_names and is_board_excluded(qid, qname, excluded_names):
+                excluded_board_count += 1
+                continue
+            if filters.get("exclude_children") and t.get("problemTicketID"):
+                continue
+            sid = str(t.get("source")) if t.get("source") is not None else None
+            if sid and sid in skip_source_ids:
+                continue
+            if only_source_ids is not None and not (sid and sid in only_source_ids):
+                continue
+            cid = t.get("companyID")
+            if cid is None:
+                continue
+            normalized.append(
+                {
+                    "customer_id": cid,
+                    "customer_name": names_by_id.get(cid),
+                    "created_at": ticket_created_at(t.get("createDate")),
+                }
+            )
+
+        print(f"  fetched page {page} ({len(batch)} tickets, {len(normalized)} kept so far)")
+        url = (page_json.get("pageDetails") or {}).get("nextPageUrl")
+
+    return normalized, excluded_board_count
+
 
 def main():
     parser = argparse.ArgumentParser(description="Thread Ticket Volume Report — Autotask")
-    parser.add_argument("--days", type=int, default=90, help="Lookback window in days (default: 90)")
-    parser.add_argument(
-        "--exclude-boards", type=str, default=None,
-        help="Comma-separated list of ticket Queue names and/or IDs to exclude "
-             "(e.g. an automated-alerts queue that shouldn't count as a real ticket)"
-    )
-    parser.add_argument(
-        "--list-boards", action="store_true",
-        help="List all ticket Queues with their IDs and exit (use this to find "
-             "values for --exclude-boards)"
-    )
+    add_common_report_args(parser)
+    parser.add_argument("--list-boards", action="store_true", help="List ticket Queues and exit")
+    parser.add_argument("--list-sources", action="store_true", help="List ticket sources and exit")
     args = parser.parse_args()
 
     print("Thread Ticket Volume Report Tool — Autotask")
     print("This runs locally. Your credentials and ticket data never leave this machine.\n")
 
     creds = load_credentials()
-
     print("\nResolving your Autotask zone...")
     base_url = get_zone_base_url(creds)
 
     if args.list_boards:
         queues = fetch_queues(creds, base_url)
         print("\nTicket Queues in this Autotask instance:")
-        for q in sorted(queues, key=lambda q: (q["name"] or "").lower()):
+        for q in sorted(queues, key=lambda x: (x["name"] or "").lower()):
             print(f"  {q['id']:>6}  {q['name']}")
         return
 
-    excluded_boards = parse_board_exclusions(args.exclude_boards)
-    start_date = datetime.now(timezone.utc) - timedelta(days=args.days)
+    if args.list_sources:
+        sources = fetch_sources(creds, base_url)
+        print("\nTicket sources in this Autotask instance:")
+        for s in sorted(sources, key=lambda x: (x["name"] or "").lower()):
+            print(f"  {s['id']:>6}  {s['name']}")
+        return
 
-    print(f"Fetching tickets since {start_date.strftime('%Y-%m-%d')}...")
-    raw_tickets = fetch_tickets(creds, base_url, start_date)
-    print(f"Retrieved {len(raw_tickets)} tickets.")
+    excluded_tokens = parse_board_exclusions(args.exclude_boards)
+    excluded_sources = parse_source_exclusions(args.exclude_sources)
+    window = create_monthly_window(args.days)
 
-    if excluded_boards:
-        queue_names = {q["id"]: q["name"] for q in fetch_queues(creds, base_url)}
-        raw_tickets, excluded_count = filter_tickets_by_board(raw_tickets, excluded_boards, queue_names)
-        print(f"Excluded {excluded_count} tickets from queue(s): {args.exclude_boards}")
-    print()
+    queues = fetch_queues(creds, base_url)
+    queue_names = {q["id"]: q["name"] for q in queues}
+    queue_names.update({int(q["id"]): q["name"] for q in queues if str(q["id"]).isdigit()})
 
-    company_ids = {t["companyID"] for t in raw_tickets if t.get("companyID") is not None}
-    print(f"Resolving names for {len(company_ids)} companies...")
-    names_by_id = fetch_company_names(creds, base_url, company_ids)
+    api_filters = {}
+    if excluded_tokens:
+        api_filters.update(board_api_filter(queues, excluded_tokens))
 
-    normalized_tickets = [
-        {
-            "customer_id": t["companyID"],
-            "customer_name": names_by_id.get(t["companyID"]),
-        }
-        for t in raw_tickets
-        if t.get("companyID") is not None
-    ]
+    only_source_ids = None
+    skip_source_ids = excluded_sources
+    if excluded_sources:
+        sources = fetch_sources(creds, base_url)
+        sf = source_api_filter(sources, excluded_sources)
+        api_filters.update(sf)
+        if "include_source_ids" in sf:
+            only_source_ids = set(sf["include_source_ids"])
+            skip_source_ids = set()
 
-    counts, names = aggregate_by_customer(normalized_tickets)
-    rows, mapping = anonymize(counts, names)
+    if args.exclude_children:
+        api_filters["exclude_children"] = True
 
-    report_path = write_report(rows, args.days, psa_name="Autotask")
-    mapping_path = write_local_mapping(mapping)
+    print(f"\nFetching tickets for the last {args.days} days...")
+    normalized, excluded_count = fetch_tickets(
+        creds,
+        base_url,
+        window,
+        api_filters,
+        excluded_tokens,
+        queue_names,
+        skip_source_ids,
+        only_source_ids,
+    )
+    print(f"Retrieved {len(normalized)} tickets.")
+    if excluded_tokens:
+        print(f"Excluded {excluded_count} tickets matching your queue filter.")
 
-    print("Done!\n")
+    counts, names, monthly = aggregate_by_customer(normalized)
+    rows, mapping = anonymize(counts, names, monthly)
+
+    report_path = write_report(
+        rows,
+        args.days,
+        psa_name="Autotask",
+        msp_name=args.msp_name,
+        monthly_window=window,
+    )
+    mapping_path = write_local_mapping(mapping, msp_name=args.msp_name, days=args.days)
+
+    print("\nDone!\n")
     print(f"  Anonymized report (share this with your Thread rep): {report_path}")
     print(f"  Local-only name mapping (keep this, do NOT share):   {mapping_path}\n")
     print(f"Total customers: {len(rows)}   Total tickets: {sum(r['ticket_count'] for r in rows)}")
